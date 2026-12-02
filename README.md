@@ -1,136 +1,83 @@
-# observational-memory (Claude Code plugin)
+# observational-memory
 
-Observational memory for Claude Code, modelled on
-[pi-observational-memory](https://github.com/elpapi42/pi-observational-memory), with one addition:
-reflections the dropper evicts are **archived to a long-term project store** instead of being lost,
-and a **recaller** subagent brings them back when Claude decides it needs them.
+A Claude Code plugin that gives Claude a memory of the conversation that survives `/clear` and
+compaction. It is modelled on [pi-observational-memory](https://github.com/elpapi42/pi-observational-memory).
 
-## How it works
+While you work, small background agents take notes:
 
-| Agent | When | What |
-|---|---|---|
-| Observer | `Stop` hook, in the background, once ≥ `observeAfterTokens` of transcript is unobserved | Transcript slice → short, timestamped observations with relevance and source entry ids |
-| Reflector | Same worker, once ≥ `reflectAfterTokens` of raw transcript has been observed since the last reflection, and only when the observer is caught up | Observations → durable reflections citing supporting observation ids |
-| Dropper | Same worker, when an active pool is over its max | **Drops** observations (tombstoned, still searchable); **archives** reflections not relevant to the current work into long-term memory |
-| Recaller | Only when Claude delegates to it (`observational-memory:recaller`) | Searches memory, expands ids, answers with citations, restores archived reflections that matter to the current work |
+- the **observer** writes short observations about what happened,
+- the **reflector** merges them into durable reflections,
+- the **dropper** keeps memory small: it drops old observations and archives reflections that
+  aren't relevant to the current work into a long-term store for the project.
 
-Memory reaches the context only through `SessionStart`: after `/clear`, after compaction, and on
-`--resume`, the hook adds a deterministic render (`## Reflections`, `## Observations`, ids,
-timestamps, relevance). Nothing is injected on each prompt.
-
-- **Threads.** A memory thread is tied to the Claude Code process, so it **survives `/clear`** (which
-  creates a new session id). A new `claude` start begins a new thread; `--resume` re-joins the thread
-  of the resumed session. Archived reflections are shared by every thread in the project.
-- **Before `/clear`/compaction.** `SessionStart(clear)` and `PreCompact` synchronously observe up to
-  `compactionCatchUpMaxChunks` chunks of the unobserved tail, so recent work is in memory first.
-  `PreCompact` also tells the native summarizer to keep its summary short, because the memory block is
-  added right after it.
-- **Context pressure.** The `Stop` hook reads real token usage from the transcript and shows a
-  message as the context crosses each of `warnAtRatios`, suggesting `/clear`.
-
-### Limits
-
-- Claude Code truncates hook output added to context at **~10,000 characters**: anything longer
-  is replaced by a file pointer and a 2 KB preview. The render is therefore capped at
-  `renderMaxChars` (9,500), and the default pools are small. Whatever doesn't fit stays
-  reachable through the recaller.
-- Hooks can't replace the native compaction summary or run `/clear`. You run `/clear`; native
-  compaction remains as a safety net.
-- Memory isn't branch-aware: rewinding the conversation doesn't rewind memory.
+After `/clear` or compaction, Claude gets the memory back automatically. When it needs something
+older, it asks the **recaller**, a subagent that searches the memory, including the long-term archive
+from past sessions.
 
 ## Requirements
 
-- Linux or macOS, Python ≥ 3.10.
-- [`uv`](https://docs.astral.sh/uv/) on `PATH`. The worker is a PEP 723 script and `uv` installs
-  `claude-agent-sdk` on first run. Without `uv`, `claude-agent-sdk` must be importable by `python3`.
-- The worker reuses your Claude Code login; no API key is needed.
+- Linux or macOS with Python 3.10+
+- [uv](https://docs.astral.sh/uv/) (installs the Claude Agent SDK for the background agents)
+- No API key: the agents use your Claude Code login
 
-## Install / try
+## Getting started
 
 ```sh
 claude --plugin-dir /path/to/claude-observational-memory
 ```
 
-Recommended user settings (`~/.claude/settings.json`), which a plugin cannot set itself:
+To use it **instead of** Claude's built-in memory in a project, run this inside Claude Code there,
+then restart with `claude --continue`:
 
-```json
-{ "autoMemoryEnabled": false }
+```
+/observational-memory:setup
 ```
 
-Leave auto-compaction on as a safety net. To turn it off entirely, also set
-`"autoCompactEnabled": false` (or `DISABLE_AUTO_COMPACT=1`).
+When the context gets full, Claude Code shows a message. Run `/clear` and the memory carries over.
 
 ## Commands
 
-- `/observational-memory:status` shows pool sizes, thresholds and the unobserved backlog.
-- `/observational-memory:view` shows the block that will be injected after `/clear` or compaction.
-- `/observational-memory:view-full` shows every active and dropped record in this thread.
+| Command | What it does |
+|---|---|
+| `/observational-memory:setup` | Turn off Claude's built-in memory for this project. Options: `shared` (team settings), `user` (all projects), `no-autocompact`, `check`, `undo` |
+| `/observational-memory:status` | Memory sizes, thresholds, models, where the data is stored |
+| `/observational-memory:view` | The memory block Claude gets after `/clear` |
+| `/observational-memory:view-full` | Everything in this conversation's memory |
+
+## Where your data goes
+
+Memory is stored **in the project**, in `.claude/observational-memory/om.db`. That folder gets a
+`.gitignore` so the database isn't committed, and deleting the project deletes its memory. To store it
+outside the project, set `"memoryStore": "shared"` (see below).
 
 ## Configuration
 
-Write `~/.claude/observational-memory/config.json` (global), or
-`<project>/.claude/observational-memory.json` (project; this wins). Defaults are in `om/config.py`:
+Optional. Create `~/.claude/observational-memory/config.json` for all projects, or
+`<project>/.claude/observational-memory.json` for one project (this one wins). For example:
 
-| Key | Default | |
+```json
+{ "model": "sonnet", "contextWindow": 1000000 }
+```
+
+| Setting | Default | |
 |---|---|---|
-| `model` | unset | Worker model for all stages; `observerModel` / `reflectorModel` / `dropperModel` override per stage. When unset, the prompt file's `model:` is used (shipped: `haiku`) |
-| `observeAfterTokens` | 10000 | Unobserved transcript tokens before the observer runs |
-| `reflectAfterTokens` | 20000 | Observed raw tokens since last reflection before the reflector runs |
-| `observerChunkMaxTokens` | 40000 | Max transcript per observer call |
-| `observationsPoolMaxTokens` / `…TargetTokens` | 1400 / 900 | Active observation pool; dropper trims max → target |
-| `reflectionsPoolMaxTokens` / `…TargetTokens` | 1000 / 600 | Active reflection pool; dropper archives max → target |
-| `renderMaxChars` | 9500 | Size of the injected memory block |
-| `contextWindow` | 200000 | Used for context-pressure warnings (set 1000000 for 1M-context models) |
-| `warnAtRatios` | `[0.75, 0.85, 0.92]` | When to suggest `/clear` |
-| `compactionCatchUpMaxChunks` | 2 | Synchronous observer chunks before `/clear`/compaction |
-| `workerMemoryMaxTokens` | 6000 | Prior memory shown to the observer |
-| `passive` | false | Stop all background work (`OM_PASSIVE=1` overrides) |
+| `model` | `haiku` | Model for the background agents (`observerModel`, `reflectorModel`, `dropperModel` set one stage) |
+| `memoryStore` | `"project"` | `"shared"` stores memory in `~/.claude/observational-memory/` instead |
+| `contextWindow` | `200000` | Your model's context size, used for the "context is full" warnings |
+| `observeAfterTokens` | `10000` | How much new conversation triggers the observer |
+| `passive` | `false` | Pause note-taking; existing memory is still used (`OM_PASSIVE=1` for one session) |
 
-Token counts are estimates (characters / 4).
+All settings and their defaults are in [`om/config.py`](om/config.py).
 
-### Worker prompts
+To change how an agent thinks, copy its prompt from [`prompts/`](prompts/) to
+`<project>/.claude/observational-memory/prompts/` or `~/.claude/observational-memory/prompts/` and
+edit it.
 
-The observer, reflector and dropper system prompts are markdown files with frontmatter in `prompts/`,
-like the recaller in `agents/`:
+## Good to know
 
-```markdown
----
-name: observer
-description: Distills a transcript slice into short, factual, timestamped observations.
-model: haiku
----
-
-You are the OBSERVER in an observational-memory system ...
-```
-
-To customize one without editing the plugin, copy it to either location below. The first match wins
-and replaces the whole file:
-
-1. `<project>/.claude/observational-memory/prompts/<stage>.md` (project)
-2. `~/.claude/observational-memory/prompts/<stage>.md` (user)
-3. `<plugin>/prompts/<stage>.md` (shipped default)
-
-`/observational-memory:status` shows which file and model each stage uses. The JSON output schemas
-stay in `om/workers.py`, because the code validates against them. A prompt can change *what* the
-worker selects, but not the shape of its answer.
-
-## Layout
-
-```
-.claude-plugin/plugin.json   manifest
-hooks/hooks.json             SessionStart, Stop, PreCompact, SessionEnd → scripts/hook.py
-.mcp.json                    stdlib MCP server: search_memory, recall, restore_reflections
-agents/recaller.md           recaller subagent (haiku, memory tools only)
-prompts/                     observer / reflector / dropper system prompts (frontmatter: model)
-commands/                    status / view / view-full
-scripts/hook.py              hook entry (stdlib only, fast)
-scripts/worker.py            observer → reflector → dropper (uv script, claude-agent-sdk)
-scripts/mcp_server.py        MCP server
-om/                          store (SQLite + FTS5), transcript parsing, rendering, workers, binding
-```
-
-Data lives in `~/.claude/observational-memory/` (`OM_DATA_DIR` overrides): one SQLite DB per project
-under `projects/`, process→thread bindings under `procs/`, logs in `om.log` and `worker.log`.
-
-Worker model calls run with no tools, no MCP servers, no settings (so no plugins or hooks), no session
-persistence, and `OM_INNER=1` as a recursion guard.
+- The memory Claude gets back after `/clear` is limited to about 9,500 characters, because Claude
+  Code cuts off longer hook output. Anything beyond that is still reachable through the recaller.
+- Each `claude` start begins a new memory thread. `/clear`, `--continue` and `--resume` keep it.
+  Archived reflections are shared by all sessions in the project.
+- Rewinding a conversation doesn't rewind its memory.
+- Logs: `~/.claude/observational-memory/om.log` and `worker.log`.

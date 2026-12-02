@@ -26,6 +26,7 @@ def main() -> int:
     if cmd == "status":
         sess = store.session(b["session"])
         print(f"project:      {root}\nthread:       {thread}\nsession:      {b['session']}")
+        print(f"store:        {store.path}  (memoryStore={s['memoryStore']})")
         print(f"observations: {len(obs)} active (~{sum(o['tokens'] for o in obs)} tok / max "
               f"{s['observationsPoolMaxTokens']}), {len(dropped)} dropped")
         print(f"reflections:  {len(refl)} active (~{sum(r['tokens'] for r in refl)} tok / max "

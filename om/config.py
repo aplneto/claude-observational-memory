@@ -10,6 +10,9 @@ DEFAULTS: dict = {
     # Worker model (any value `claude --model` accepts). Precedence per stage:
     # `<stage>Model` > `model` > the prompt file's frontmatter `model:` > "haiku".
     "model": None,
+    # Where the memory database lives: "project" = <project>/.claude/observational-memory/,
+    # "shared" = ~/.claude/observational-memory/projects/<slug>/ (outside the project tree).
+    "memoryStore": "project",
     "observerModel": None,
     "reflectorModel": None,
     "dropperModel": None,
@@ -56,11 +59,56 @@ def project_root(cwd: str | None) -> str:
     return os.path.abspath(cwd)
 
 
-def project_dir(root: str) -> Path:
+def shared_project_dir(root: str) -> Path:
     slug = root.strip("/").replace("/", "-") or "root"
-    d = data_dir() / "projects" / slug
+    return data_dir() / "projects" / slug
+
+
+def in_project_dir(root: str) -> Path:
+    return Path(root) / ".claude" / "observational-memory"
+
+
+PROJECT_GITIGNORE = "# observational-memory: keep the database out of git; prompts/ may be committed\nom.db*\n*.lock\n"
+
+
+def project_dir(root: str) -> Path:
+    """Where this project's memory database lives (setting `memoryStore`).
+
+    project (default): <project>/.claude/observational-memory/  - travels and is deleted with the project
+    shared:            ~/.claude/observational-memory/projects/<slug>/  - outside the project tree
+    """
+    if load_settings(root)["memoryStore"] == "shared":
+        d = shared_project_dir(root)
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    d = in_project_dir(root)
     d.mkdir(parents=True, exist_ok=True)
+    gi = d / ".gitignore"
+    if not gi.exists():
+        gi.write_text(PROJECT_GITIGNORE)
+    _migrate_from_shared(root, d)
     return d
+
+
+def _migrate_from_shared(root: str, dest: Path) -> None:
+    """One-time move of a database created under the old shared default into the project."""
+    import sqlite3
+    import time
+
+    src_dir = shared_project_dir(root)
+    src, dst = src_dir / "om.db", dest / "om.db"
+    if dst.exists() or not src.exists():
+        return
+    try:
+        tmp = dest / "om.db.migrating"
+        with sqlite3.connect(src, timeout=30) as a, sqlite3.connect(tmp) as b:
+            a.backup(b)  # consistent snapshot, WAL included
+        os.replace(tmp, dst)
+        moved = src_dir.with_name(src_dir.name + f".migrated-{time.strftime('%Y%m%d-%H%M%S')}")
+        src_dir.rename(moved)
+        log(f"migrated memory store {src} -> {dst}; old copy kept at {moved}")
+    except Exception as e:  # noqa: BLE001 - fall back to a fresh store rather than break the hook
+        log(f"migration from {src} failed: {type(e).__name__}: {e}")
 
 
 def load_settings(root: str | None = None) -> dict:
@@ -79,6 +127,8 @@ def load_settings(root: str | None = None) -> dict:
     env = os.environ.get("OM_PASSIVE")
     if env is not None:
         s["passive"] = env.strip().lower() in ("1", "true", "yes", "on")
+    if s["memoryStore"] not in ("project", "shared"):
+        s["memoryStore"] = "project"
     s["_root"] = root
     return s
 
