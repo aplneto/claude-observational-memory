@@ -1,0 +1,6 @@
+{
+  "name": "observational-memory",
+  "version": "0.1.0",
+  "description": "Observational memory for Claude Code: observer, reflector and dropper agents distill the session into a ledger, archived reflections go to a long-term project store, and a recaller subagent answers memory questions on demand.",
+  "keywords": ["memory", "observational-memory", "context", "compaction"]
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "om": {
+      "command": "python3",
+      "args": ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/mcp_server.py"]
+    }
+  }
+}
